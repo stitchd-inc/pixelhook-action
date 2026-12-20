@@ -7,7 +7,7 @@ branding:
 
 inputs:
   api-key:
-    description: Pixelhook API key. Store it as a secret and pass `${{ secrets.PIXELHOOK_API_KEY }}`.
+    description: Pixelhook API key. Store it as a repository secret named PIXELHOOK_API_KEY and pass it from the secrets context; never write the key in the workflow.
     required: true
   base-url:
     description: Pixelhook API base URL.
