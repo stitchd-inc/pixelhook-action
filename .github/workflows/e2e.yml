@@ -1,0 +1,316 @@
+# End-to-end test: runs the action against the real Pixelhook API and checks what it produced.
+#
+# Needs the repository secret PIXELHOOK_API_KEY. Each run spends about 6 credits: 2 captures
+# (desktop + iPhone, 1 credit each) and 2 audits (2 credits each). The captures that are meant to
+# fail cost 0.
+# The comparison (Starter plan or above) and the flow run only run when you ask for them.
+#
+# It tests the code in this commit (`uses: ./`). To test the released version instead, run it
+# by hand with "Test the published v1 tag" ticked.
+name: E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Page to capture, audit and compare
+        default: https://example.com
+      run-compare:
+        description: Also run a comparison (Starter plan or above)
+        type: boolean
+        default: false
+      flow-id:
+        description: Also run this Capture Flow (leave empty to skip)
+        default: ""
+      test-published:
+        description: Test the published v1 tag as well as this commit
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - action.yml
+      - dist/**
+      - .github/workflows/e2e.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TEST_URL: ${{ inputs.url || 'https://example.com' }}
+
+jobs:
+  preflight:
+    name: Check the API key
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    # Pull requests from forks get no secrets; there is nothing to test with.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    outputs:
+      has-key: ${{ steps.check.outputs.has-key }}
+    steps:
+      - id: check
+        env:
+          PIXELHOOK_API_KEY: ${{ secrets.PIXELHOOK_API_KEY }}
+        run: |
+          if [ -n "$PIXELHOOK_API_KEY" ]; then
+            echo "has-key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The repository secret PIXELHOOK_API_KEY is not set, so the E2E jobs are skipped."
+            echo "has-key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  capture:
+    name: Capture on two devices
+    needs: preflight
+    if: needs.preflight.outputs.has-key == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # the results comment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: shot
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          urls: ${{ env.TEST_URL }}
+          formats: png,markdown,metadata
+          device-profiles: desktop,iphone_15_pro
+          artifact-name: e2e-capture
+          comment-on-pr: ${{ github.event_name == 'pull_request' }}
+
+      - name: Check the outputs and files
+        env:
+          RESULTS: ${{ steps.shot.outputs.results }}
+          IDS: ${{ steps.shot.outputs.capture-ids }}
+          OUTPUT_DIR: ${{ steps.shot.outputs.output-dir }}
+          CREDITS: ${{ steps.shot.outputs.credits-charged }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq .
+          test "$(echo "$RESULTS" | jq length)" = 2 || { echo "::error::Expected 2 results"; exit 1; }
+          test "$(echo "$IDS" | jq length)" = 2 || { echo "::error::Expected 2 capture ids"; exit 1; }
+          bad=$(echo "$RESULTS" | jq -r '.[] | select(.status != "completed") | "\(.device): \(.status) \(.errorCode)"')
+          [ -z "$bad" ] || { echo "::error::Captures did not complete: $bad"; exit 1; }
+          test "$OUTPUT_DIR" = pixelhook-captures
+          [[ "$CREDITS" =~ ^[0-9]+$ ]] || { echo "::error::credits-charged is not a number: $CREDITS"; exit 1; }
+          # Every listed file exists and is not empty; each device has a PNG, Markdown and metadata.
+          for f in $(echo "$RESULTS" | jq -r '.[].files[]'); do
+            [ -s "$f" ] || { echo "::error::Missing or empty file: $f"; exit 1; }
+          done
+          for device in desktop iphone_15_pro; do
+            for ext in png md metadata.json; do
+              ls "$OUTPUT_DIR"/*-"$device"."$ext" > /dev/null || { echo "::error::No .$ext file for $device"; exit 1; }
+            done
+          done
+          for png in "$OUTPUT_DIR"/*.png; do
+            magic=$(head -c 8 "$png" | od -An -tx1 | tr -d ' \n')
+            [ "$magic" = 89504e470d0a1a0a ] || { echo "::error::$png is not a PNG"; exit 1; }
+          done
+          jq -e . "$OUTPUT_DIR"/*-desktop.metadata.json > /dev/null
+          ls -l "$OUTPUT_DIR"
+
+  failure:
+    name: Report a failed capture without failing
+    needs: preflight
+    if: needs.preflight.outputs.has-key == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The selector does not exist, so Pixelhook fails the capture (0 credits).
+      - id: shot
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          urls: ${{ env.TEST_URL }}
+          capture-options: '{"failIfSelectorMissing":"#pixelhook-e2e-does-not-exist"}'
+          fail-on-error: "false"
+          upload-artifact: "false"
+
+      - name: Check that the failure was reported
+        env:
+          RESULTS: ${{ steps.shot.outputs.results }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq .
+          test "$(echo "$RESULTS" | jq -r '.[0].status')" = failed || { echo "::error::Expected status failed"; exit 1; }
+          test "$(echo "$RESULTS" | jq -r '.[0].errorCode')" = SELECTOR_MISSING || { echo "::error::Expected errorCode SELECTOR_MISSING"; exit 1; }
+
+      # The same capture with the default fail-on-error must fail the step.
+      - id: strict
+        continue-on-error: true
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          urls: ${{ env.TEST_URL }}
+          capture-options: '{"failIfSelectorMissing":"#pixelhook-e2e-does-not-exist"}'
+          upload-artifact: "false"
+
+      - name: Check that fail-on-error failed the step
+        if: steps.strict.outcome != 'failure'
+        run: |
+          echo "::error::The step should have failed with fail-on-error: true (outcome: ${{ steps.strict.outcome }})"
+          exit 1
+
+  audit:
+    name: Audit and score gate
+    needs: preflight
+    if: needs.preflight.outputs.has-key == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: audit
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          mode: audit
+          url: ${{ env.TEST_URL }}
+          min-score: "0"
+          artifact-name: e2e-audit
+
+      - name: Check the scores
+        env:
+          SCORES: ${{ steps.audit.outputs.audit-scores }}
+        run: |
+          set -euo pipefail
+          echo "$SCORES" | jq .
+          for key in overall performance accessibility seo security; do
+            echo "$SCORES" | jq -e --arg k "$key" '.[$k] | type == "number" and . >= 0 and . <= 100' > /dev/null \
+              || { echo "::error::Score $key is missing or out of range"; exit 1; }
+          done
+
+      # A threshold no page can reach must fail the step (a second audit).
+      - id: gate
+        continue-on-error: true
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          mode: audit
+          url: ${{ env.TEST_URL }}
+          min-score: "101"
+          upload-artifact: "false"
+
+      - name: Check that the score gate failed the step
+        if: steps.gate.outcome != 'failure'
+        run: |
+          echo "::error::min-score 101 should have failed the step (outcome: ${{ steps.gate.outcome }})"
+          exit 1
+
+  compare:
+    name: Compare devices
+    needs: preflight
+    if: needs.preflight.outputs.has-key == 'true' && inputs.run-compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: compare
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          mode: compare
+          url: ${{ env.TEST_URL }}
+          profiles: desktop,pixel_8
+          artifact-name: e2e-compare
+
+      - name: Check the comparison
+        env:
+          RESULTS: ${{ steps.compare.outputs.results }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq .
+          test "$(echo "$RESULTS" | jq -r '.[0].status')" = completed || { echo "::error::Comparison did not complete"; exit 1; }
+          for f in $(echo "$RESULTS" | jq -r '.[].files[]'); do
+            [ -s "$f" ] || { echo "::error::Missing or empty file: $f"; exit 1; }
+          done
+
+  flow:
+    name: Run a Capture Flow
+    needs: preflight
+    if: needs.preflight.outputs.has-key == 'true' && inputs.flow-id
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: flow
+        uses: ./
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          mode: flow
+          flow-id: ${{ inputs.flow-id }}
+          artifact-name: e2e-flow
+
+      - name: Check the run
+        env:
+          RUN_ID: ${{ steps.flow.outputs.run-id }}
+          RUN_STATUS: ${{ steps.flow.outputs.run-status }}
+        run: |
+          set -euo pipefail
+          echo "run $RUN_ID: $RUN_STATUS"
+          [ -n "$RUN_ID" ] || { echo "::error::No run-id output"; exit 1; }
+          test "$RUN_STATUS" = completed || { echo "::error::Flow run ended $RUN_STATUS"; exit 1; }
+
+  published:
+    name: Published v1 tag
+    needs: preflight
+    if: needs.preflight.outputs.has-key == 'true' && inputs.test-published
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: shot
+        uses: stitchd-inc/pixelhook-action@v1
+        with:
+          api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+          urls: ${{ env.TEST_URL }}
+          formats: png
+          artifact-name: e2e-published
+
+      - name: Check the capture
+        env:
+          RESULTS: ${{ steps.shot.outputs.results }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq .
+          test "$(echo "$RESULTS" | jq -r '.[0].status')" = completed || { echo "::error::Capture did not complete"; exit 1; }
+          f=$(echo "$RESULTS" | jq -r '.[0].files[0]')
+          [ -s "$f" ] || { echo "::error::Missing or empty file: $f"; exit 1; }
+
+  artifacts:
+    name: Check the uploaded artifacts
+    needs: [capture, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          names=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[].name')
+          echo "$names"
+          for want in e2e-capture e2e-audit; do
+            grep -qx "$want" <<< "$names" || { echo "::error::Artifact $want was not uploaded"; exit 1; }
+          done

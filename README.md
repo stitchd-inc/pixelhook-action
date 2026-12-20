@@ -221,7 +221,15 @@ npm run build       # writes dist/index.js
 npm run check-dist  # fails if dist/index.js is not the output of the current source
 ```
 
-`dist/index.js` is committed, because GitHub runs it directly. Run `npm run build` and commit `dist/` with each source change. A CI job can run `npm ci && npm run check-dist` to check this.
+`dist/index.js` is committed, because GitHub runs it directly. Run `npm run build` and commit `dist/` with each source change. CI (`.github/workflows/ci.yml`) runs the typecheck, the tests and `npm run check-dist` on every push and pull request.
+
+### End-to-end test
+
+`.github/workflows/e2e.yml` runs the action against the real Pixelhook API and checks what it produced: the outputs, the saved files, the uploaded artifacts, a failed capture with and without `fail-on-error`, and the audit scores and score gate. It needs the repository secret `PIXELHOOK_API_KEY` and is skipped without it.
+
+- It runs on pull requests that change `action.yml`, `dist/` or the workflow itself (not from forks, which get no secrets), and posts the results comment on the pull request.
+- Run it by hand from **Actions > E2E > Run workflow**. You can change the page, add a device comparison (Starter plan or above) or a Capture Flow run, and test the published `v1` tag as well as the current commit.
+- Each run spends about 6 credits: 2 captures (1 credit each) and 2 audits (2 credits each). The captures that are meant to fail cost nothing. A comparison adds 1 credit per device.
 
 The code is in `src/`: `inputs.ts` reads and checks the inputs, `modes.ts` runs the four modes, `files.ts` names and saves the files, `report.ts` makes the summary and the comment, and `run.ts` connects them. The action uses the official [`@pixelhook/sdk`](https://www.npmjs.com/package/@pixelhook/sdk).
 
