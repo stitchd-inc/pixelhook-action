@@ -138,6 +138,21 @@ Scores go from 0 to 100. The overall score is the rounded mean of the four categ
 
 The action saves one image for each device and `<host>-<path>-comparison.json` (the comparison without the images). The job summary shows the content parity and the latency difference for each device.
 
+### Bot-protected pages and other countries
+
+```yaml
+- uses: stitchd-inc/pixelhook-action@v1
+  with:
+    api-key: ${{ secrets.PIXELHOOK_API_KEY }}
+    urls: https://www.example.com/
+    capture-options: '{"stealth":"auto","proxyMode":"always","proxyCountry":"de"}'
+```
+
+- `stealth` acts like a person when a page shows a bot challenge: `off` (default), `auto` or `always`. Paid plans only. It adds 1 credit to each capture that used it.
+- `proxyMode: "always"` sends the capture through Pixelhook's managed residential proxy, so the page loads as it does for visitors in `proxyCountry` (default `us`). Pro plan and up. It adds 5 credits for the first 5 MB through the proxy, then 2 credits for each further started MB.
+
+You can use either option alone. For the country list and the full pricing, read the [capture options](https://pixelhook.dev/docs).
+
 ### Use the outputs
 
 ```yaml

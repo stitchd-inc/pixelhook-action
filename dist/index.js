@@ -106297,7 +106297,7 @@ var CAPTURE_FORMATS = [
   "json",
   "audit"
 ];
-var SDK_VERSION4 = "3.1.1";
+var SDK_VERSION4 = "3.2.0";
 var CLIENT_ID = `pixelhook-js/${SDK_VERSION4}`;
 var DEFAULT_BASE_URL = "https://pixelhook.dev";
 var DEFAULT_TIMEOUT_MS = 6e4;
@@ -107080,6 +107080,7 @@ var PixelhookClient = class {
       "POST"
     );
   }
+  /** Live capability metadata (`GET /api/v1/capabilities`; no API key needed). */
   capabilities() {
     return this.request("/api/v1/capabilities", "GET");
   }
