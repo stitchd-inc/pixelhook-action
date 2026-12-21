@@ -18,7 +18,7 @@
     "@actions/artifact": "^6.3.1",
     "@actions/core": "^3.0.1",
     "@actions/github": "^9.1.1",
-    "@pixelhook/sdk": "^3.1.1"
+    "@pixelhook/sdk": "^3.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
