@@ -1,0 +1,159 @@
+# Release the action: Actions > Release > Run workflow, on main.
+#
+# It reads the version from package.json (for example 1.2.3), runs the same checks as CI, then
+# creates the tag v1.2.3 on that commit, moves the major tag (v1) to it, and makes a GitHub
+# release with notes generated from the merged pull requests.
+#
+# It stops before it changes anything if:
+# - the version is not newer than the newest release with the same major version,
+# - the major tag is on a commit that is not in the history of this commit (it only moves forward).
+# A version with a new major (2.0.0) starts a new major tag (v2) and leaves v1 alone.
+#
+# If a run fails after the tag was made, run it again on the same commit: it keeps the tags it
+# already made and makes what is missing.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Make a draft release (publish it by hand, for example to list it on the GitHub Marketplace)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      major: ${{ steps.version.outputs.major }}
+    steps:
+      - name: Run only on main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the release on main, not on $GITHUB_REF."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check-dist
+
+      - name: Check the version and the tags
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ ! "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::package.json version \"$version\" is not MAJOR.MINOR.PATCH."
+            exit 1
+          fi
+          tag="v$version"
+          major="v${BASH_REMATCH[1]}"
+
+          # The commit that a tag points to (it follows annotated tags), or nothing.
+          # On a 404, gh prints the error body to stdout: count any failure as "no tag".
+          tag_commit() {
+            local obj
+            obj=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$1" --jq '.object.type + " " + .object.sha' 2>/dev/null) || return 0
+            if [[ "$obj" == tag\ * ]]; then
+              gh api "repos/$GITHUB_REPOSITORY/git/tags/${obj#tag }" --jq .object.sha
+            else
+              echo "${obj#commit }"
+            fi
+          }
+
+          existing=$(tag_commit "$tag")
+          if [[ -n "$existing" && "$existing" != "$GITHUB_SHA" ]]; then
+            echo "::error::$tag already exists on $existing. Raise the version in package.json."
+            exit 1
+          fi
+
+          if [[ -z "$existing" ]]; then
+            newest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$major." --jq '.[].ref | ltrimstr("refs/tags/v")' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+            if [[ -n "$newest" && "$(printf '%s\n%s\n' "$newest" "$version" | sort -V | tail -n 1)" != "$version" ]]; then
+              echo "::error::$tag is not newer than the newest release, v$newest. Raise the version in package.json."
+              exit 1
+            fi
+          fi
+
+          major_commit=$(tag_commit "$major")
+          if [[ -n "$major_commit" && "$major_commit" != "$GITHUB_SHA" ]]; then
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$major_commit...$GITHUB_SHA" --jq .status)
+            if [[ "$status" != "ahead" ]]; then
+              echo "::error::$major is on $major_commit, which is not in the history of $GITHUB_SHA ($status). It only moves forward."
+              exit 1
+            fi
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "major=$major" >> "$GITHUB_OUTPUT"
+          echo "::notice::Will release $tag and move $major to $GITHUB_SHA"
+
+  release:
+    name: Release ${{ needs.check.outputs.tag }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create and move tags, create the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      MAJOR: ${{ needs.check.outputs.major }}
+      DRAFT: ${{ inputs.draft }}
+    steps:
+      - name: Create ${{ needs.check.outputs.tag }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "::notice::$TAG already exists (checked: on $GITHUB_SHA)"
+            exit 0
+          fi
+          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$TAG" -f message="$TAG" \
+            -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$tag_object" >/dev/null
+          echo "::notice::Created $TAG on $GITHUB_SHA"
+
+      - name: Move ${{ needs.check.outputs.major }}
+        run: |
+          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$MAJOR" -f message="$MAJOR ($TAG)" \
+            -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$MAJOR" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$MAJOR" -f sha="$tag_object" -F force=true >/dev/null
+            echo "::notice::Moved $MAJOR to $GITHUB_SHA"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MAJOR" -f sha="$tag_object" >/dev/null
+            echo "::notice::Created $MAJOR on $GITHUB_SHA"
+          fi
+
+      - name: Create the release
+        run: |
+          # The list includes draft releases, which releases/tags/<tag> does not find.
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "any(.[]; .tag_name == \"$TAG\")")" == "true" ]]; then
+            echo "::notice::A release for $TAG already exists"
+            exit 0
+          fi
+          url=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="$TAG" \
+            -F generate_release_notes=true -F draft="$DRAFT" --jq .html_url)
+          if [[ "$DRAFT" == "true" ]]; then
+            echo "::notice::Draft release: $url. Publish it by hand (tick the Marketplace box to list it there)."
+          else
+            echo "::notice::Released: $url"
+          fi
