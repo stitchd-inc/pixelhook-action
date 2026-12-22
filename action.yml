@@ -3,7 +3,7 @@ description: Capture screenshots, PDFs, videos and Markdown of web pages, run Ca
 author: Pixelhook
 branding:
   icon: camera
-  color: purple
+  color: green
 
 inputs:
   api-key:
