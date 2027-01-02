@@ -207,7 +207,7 @@ The action runs at most 3 captures at a time. The Pixelhook API also limits how 
 
 - The action does not need `actions/checkout`. Do not run code from the pull request in the same job as the API key.
 - Use `pull_request`, not `pull_request_target`.
-- Pin the action to a full commit SHA if your policy requires it, for example `uses: stitchd-inc/pixelhook-action@<commit sha> # v2.1.0`.
+- Pin the action to a full commit SHA if your policy requires it, for example `uses: stitchd-inc/pixelhook-action@<commit sha> # v2.1.1`.
 - The action does not show the values of a URL's query (`?token=…`) in logs, outputs, comments, summaries or file names: it writes `REDACTED`. The files themselves can contain the page's address. If the page needs a token, for example to get past the protection of a preview deployment, send it as a header: `capture-options: '{"headers":{"x-vercel-protection-bypass":"${{ secrets.BYPASS_TOKEN }}"}}'`.
 - URLs with a user name or password are refused. To capture a page behind HTTP Basic auth, put `httpAuth` in `capture-options` and read the password from a secret.
 

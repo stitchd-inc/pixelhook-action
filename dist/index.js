@@ -106298,7 +106298,7 @@ var CAPTURE_FORMATS = [
   "audit",
   "accessibility"
 ];
-var SDK_VERSION4 = "3.4.0";
+var SDK_VERSION4 = "4.1.0";
 var CLIENT_ID = `pixelhook-js/${SDK_VERSION4}`;
 var DEFAULT_BASE_URL = "https://pixelhook.dev";
 var DEFAULT_TIMEOUT_MS = 6e4;
@@ -106529,17 +106529,6 @@ async function getSubtleCrypto() {
   }
   throw new Error("The Web Crypto API is not available in this runtime");
 }
-var DEFAULT_COMPARE_PROFILES = ["desktop", "iphone_15_pro"];
-function compareBody(options) {
-  assertOptionsObject("compare", options);
-  const { profiles = DEFAULT_COMPARE_PROFILES, ...rest } = options;
-  return { ...rest, profiles };
-}
-function assertOptionsObject(method, value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${method}() takes an options object with a url.`);
-  }
-}
 function validateApiKey(apiKey) {
   const key = typeof apiKey === "string" ? apiKey.trim() : "";
   if (!key) throw new Error("PixelhookClient requires an apiKey");
@@ -106619,6 +106608,7 @@ var PixelhookClient = class {
    * One HTTP exchange with the configured timeout (per attempt) and retry policy. `read` consumes
    * the body of every response, including responses that are retried. A timeout surfaces as
    * `PixelhookError` code `TIMEOUT`; other network failures as {@link PixelhookConnectionError}.
+   * `repeated` is true when the server may have processed an earlier attempt.
    */
   async send(url2, init, read, {
     hasIdempotencyKey = false,
@@ -106630,6 +106620,7 @@ var PixelhookClient = class {
       if (deadline && Date.now() + ms > deadline.at) throw deadline.error();
       await sleep(ms);
     };
+    let repeated = false;
     for (let attempt = 0; ; attempt += 1) {
       const attempts = attempt + 1;
       const canRetry = attempt < this.maxRetries;
@@ -106648,7 +106639,9 @@ var PixelhookClient = class {
       } catch (err) {
         if (deadline && Date.now() >= deadline.at) throw deadline.error();
         const isTimeout = timedOut(err);
-        if (canRetry && (idempotent || !isTimeout && isPreSendFailure(err))) {
+        const unsent = !isTimeout && isPreSendFailure(err);
+        if (canRetry && (idempotent || unsent)) {
+          repeated ||= !unsent;
           await pause(backoffMs(attempt));
           continue;
         }
@@ -106664,6 +106657,7 @@ var PixelhookClient = class {
       } catch (err) {
         if (deadline && Date.now() >= deadline.at) throw deadline.error();
         if (canRetry && idempotent) {
+          repeated = true;
           await pause(backoffMs(attempt));
           continue;
         }
@@ -106678,16 +106672,25 @@ var PixelhookClient = class {
         const retryable = idempotent ? RETRY_STATUSES_IDEMPOTENT.has(res.status) || // IDEMPOTENCY_KEY_IN_USE: the first attempt is still running; its response follows.
         hasIdempotencyKey && res.status === 409 && retryAfter !== null : res.status === 429 || res.status === 503 && retryAfter !== null;
         if (retryable) {
+          repeated ||= res.status !== 429;
           await pause(retryAfter ?? backoffMs(attempt));
           continue;
         }
       }
-      return { res, data };
+      return { res, data, repeated };
     }
   }
-  async request(path6, method = "GET", body2, { idempotencyKey, deadline } = {}) {
+  async request(path6, method = "GET", body2, {
+    idempotencyKey,
+    deadline,
+    gone
+  } = {}) {
     assertPathSegments(path6);
-    const { res, data: text } = await this.send(
+    const {
+      res,
+      data: text,
+      repeated
+    } = await this.send(
       `${this.baseUrl}${path6}`,
       {
         method,
@@ -106713,6 +106716,7 @@ var PixelhookClient = class {
     }
     if (!res.ok) {
       const error2 = data && typeof data === "object" ? data.error : void 0;
+      if (gone && repeated && res.status === 404 && error2?.code?.endsWith("NOT_FOUND")) return gone;
       throw new PixelhookError(
         typeof error2 === "object" && error2?.message || `Pixelhook API error (${res.status})`,
         res.status,
@@ -106768,10 +106772,19 @@ var PixelhookClient = class {
    * Submit a capture and wait until it finishes. Resolves with the stored capture record;
    * download files with {@link downloadArtifact}. A capture that ran but did not complete rejects
    * with a `PixelhookError` (status 422, `code` = the capture's `errorCode`, `body` = the record).
+   * Request fields that the API ignored are in the record's `warnings`.
    */
   async capture(options, wait = {}) {
-    const accepted = await this.submitCapture(options, wait);
-    return this.waitForCapture(accepted.id, wait);
+    const { id, warnings } = await this.submitCapture(options, wait);
+    const withWarnings = (record) => warnings?.length ? { ...record, warnings } : record;
+    try {
+      return withWarnings(await this.waitForCapture(id, wait));
+    } catch (err) {
+      if (!(err instanceof PixelhookError) || !err.body || err.body.id !== id) {
+        throw err;
+      }
+      throw new PixelhookError(err.message, err.status, err.code, withWarnings(err.body));
+    }
   }
   /** Poll a capture until it finishes; same result and errors as {@link capture}. */
   async waitForCapture(captureId, wait = {}) {
@@ -106798,7 +106811,7 @@ var PixelhookClient = class {
    * One page of the project's captures, newest first. Pass `nextCursor` back as `cursor` for the
    * next page; or iterate every capture with {@link iterateCaptures}.
    */
-  listCaptures({
+  async listCaptures({
     limit = 25,
     projectId,
     status,
@@ -106806,7 +106819,10 @@ var PixelhookClient = class {
   } = {}) {
     const params = new URLSearchParams({ limit: String(limit) });
     if (projectId) params.set("projectId", projectId);
-    if (status?.length) params.set("status", String(status));
+    if (Array.isArray(status) && !String(status)) {
+      throw new TypeError("status must not be an empty list: leave it out to list every capture");
+    }
+    if (status) params.set("status", String(status));
     if (cursor) params.set("cursor", cursor);
     return this.request(`/api/v1/captures?${params.toString()}`, "GET");
   }
@@ -106857,7 +106873,9 @@ var PixelhookClient = class {
   }
   /** Delete a capture and its stored artifacts. */
   deleteCapture(captureId) {
-    return this.request(`/api/v1/captures/${encodeURIComponent(captureId)}`, "DELETE");
+    return this.request(`/api/v1/captures/${encodeURIComponent(captureId)}`, "DELETE", void 0, {
+      gone: { ok: true, deletedCaptureId: captureId }
+    });
   }
   /** GET a binary body; errors keep the API's error code and message when the body is JSON. */
   async downloadBinary(path6, what) {
@@ -106948,7 +106966,9 @@ var PixelhookClient = class {
     return this.request(`/api/v1/flows/${encodeURIComponent(flowId)}/resume`, "POST");
   }
   deleteFlow(flowId) {
-    return this.request(`/api/v1/flows/${encodeURIComponent(flowId)}`, "DELETE");
+    return this.request(`/api/v1/flows/${encodeURIComponent(flowId)}`, "DELETE", void 0, {
+      gone: { ok: true, deletedFlowId: flowId }
+    });
   }
   /** Start a flow run. Resolves with the 202 body (`id` is the run id). */
   startFlowRun(flowId, submit = {}) {
@@ -107032,93 +107052,6 @@ var PixelhookClient = class {
     if (options.offset !== void 0) params.set("offset", String(options.offset));
     return this.request(`/api/v1/runs?${params.toString()}`, "GET");
   }
-  // --- Audits & Comparisons ---
-  /** Submit a website audit job (`submitAudit({ url, ...options }, submit?)`). Resolves with the 202 body. */
-  submitAudit(options, submit = {}) {
-    assertOptionsObject("submitAudit", options);
-    return this.submitJob("/api/v1/audits", { ...options }, submit);
-  }
-  /** One audit: its job status while queued or running, then the stored report. */
-  getAudit(auditId) {
-    return this.request(`/api/v1/audits/${encodeURIComponent(auditId)}`, "GET");
-  }
-  /**
-   * Run a website audit (`audit({ url, ...options }, wait?)`) and wait for the report. A failed
-   * audit rejects with `PixelhookError`.
-   */
-  async audit(options, wait = {}) {
-    assertOptionsObject("audit", options);
-    const accepted = await this.submitJob("/api/v1/audits", { ...options }, wait);
-    const { audit } = await this.waitFor(
-      `/api/v1/audits/${encodeURIComponent(accepted.id)}`,
-      (b) => b.audit?.status,
-      wait
-    );
-    if (audit.status !== "completed") {
-      const err = audit.error;
-      throw new PixelhookError(
-        err?.message ?? "Audit failed",
-        422,
-        err?.code ?? "AUDIT_FAILED",
-        audit
-      );
-    }
-    return audit;
-  }
-  /**
-   * Stored audits of a project, newest first (at most 100). `projectId` defaults to the API key's
-   * project.
-   */
-  listAudits(projectId) {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
-    return this.request(`/api/v1/audits${qs}`, "GET");
-  }
-  deleteAudit(auditId) {
-    return this.request(`/api/v1/audits/${encodeURIComponent(auditId)}`, "DELETE");
-  }
-  /**
-   * Submit a viewport comparison job (`submitComparison({ url, profiles?, ...options }, submit?)`).
-   * Resolves with the 202 body.
-   */
-  submitComparison(options, submit = {}) {
-    return this.submitJob("/api/v1/comparisons", compareBody(options), submit);
-  }
-  /** One comparison: its job status while queued or running, then the stored results. */
-  getComparison(comparisonId) {
-    return this.request(`/api/v1/comparisons/${encodeURIComponent(comparisonId)}`, "GET");
-  }
-  /**
-   * Compare a URL across 2-4 device profiles (`compare({ url, profiles?, ...options }, wait?)`)
-   * and wait for the results. A zero-retention comparison stores nothing: use
-   * {@link submitComparison} with `webhookUrl` instead.
-   */
-  async compare(options, wait = {}) {
-    const request2 = compareBody(options);
-    const accepted = await this.submitJob("/api/v1/comparisons", request2, wait);
-    const body2 = await this.waitFor(`/api/v1/comparisons/${encodeURIComponent(accepted.id)}`, (b) => b.comparison?.status, wait);
-    if (body2.result) return body2.result;
-    if (body2.comparison.status !== "completed" || !("results" in body2.comparison)) {
-      const err = body2.comparison.error;
-      throw new PixelhookError(
-        err?.message ?? "Comparison did not return results (zero-retention results go to webhookUrl)",
-        422,
-        err?.code ?? "COMPARISON_FAILED",
-        body2.comparison
-      );
-    }
-    return body2.comparison;
-  }
-  /**
-   * Stored comparisons of a project, newest first (at most 100). `projectId` defaults to the API
-   * key's project.
-   */
-  listComparisons(projectId) {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
-    return this.request(`/api/v1/comparisons${qs}`, "GET");
-  }
-  deleteComparison(comparisonId) {
-    return this.request(`/api/v1/comparisons/${encodeURIComponent(comparisonId)}`, "DELETE");
-  }
   // --- Capture presets ---
   /** The project's capture presets, oldest first. `projectId` defaults to the API key's project. */
   listPresets(projectId) {
@@ -107140,7 +107073,38 @@ var PixelhookClient = class {
     return this.request(`/api/v1/presets/${encodeURIComponent(presetId)}`, "PATCH", patch);
   }
   deletePreset(presetId) {
-    return this.request(`/api/v1/presets/${encodeURIComponent(presetId)}`, "DELETE");
+    return this.request(`/api/v1/presets/${encodeURIComponent(presetId)}`, "DELETE", void 0, {
+      gone: { ok: true, deletedPresetId: presetId }
+    });
+  }
+  // --- Visual Reviews ---
+  /**
+   * The newest Visual Reviews build of each branch, newest first. Builds are uploaded from GitHub
+   * Actions, and only a signed-in person can approve changes: an API key can read and cancel.
+   */
+  listVisualReviewBuilds(projectId) {
+    return this.request(
+      `/api/v1/visual-reviews/builds?projectId=${encodeURIComponent(projectId)}`,
+      "GET"
+    );
+  }
+  /** A build and its screenshots, with the decisions and notes of reviewers. */
+  getVisualReviewBuild(buildId) {
+    return this.request(`/api/v1/visual-reviews/builds/${encodeURIComponent(buildId)}`, "GET");
+  }
+  /** Cancel a build that has not finished. A finished one rejects with a 409. */
+  cancelVisualReviewBuild(buildId) {
+    return this.request(
+      `/api/v1/visual-reviews/builds/${encodeURIComponent(buildId)}/cancel`,
+      "POST"
+    );
+  }
+  /** The PNG of a screenshot, or with `"diff"` the image of what changed. */
+  downloadVisualReviewImage(snapshotId, kind = "image") {
+    return this.downloadBinary(
+      `/api/v1/visual-reviews/snapshots/${encodeURIComponent(snapshotId)}/${kind}`,
+      "image"
+    );
   }
   // --- Webhook signing ---
   /**
