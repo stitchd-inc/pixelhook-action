@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.1 (2027-01-02)
+
+- Uses `@pixelhook/sdk` 4.1.0. The inputs, outputs and files are the same as in 2.1.0.
+
 ## 2.1.0 (2026-12-31)
 
 - Security: the values of a URL's query, which can be a bypass token, no longer appear in logs, the
